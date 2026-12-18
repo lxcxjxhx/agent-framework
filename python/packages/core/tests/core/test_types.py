@@ -581,6 +581,20 @@ def test_finalized_response_clears_merge_modes_recursively() -> None:
     assert content.inputs[0].merge_mode is None
 
 
+def test_finalized_response_clears_merge_modes_in_mcp_tool_results() -> None:
+    mcp = Content.from_mcp_server_tool_result("a", output=[Content.from_text("hello", merge_mode="append")])
+    tool = Content.from_function_result("b", result=[Content.from_text("hello", merge_mode="append")])
+
+    response = ChatResponse.from_updates([ChatResponseUpdate(contents=[mcp, tool])])
+
+    first, second = response.messages[0].contents
+    assert first.output is not None
+    assert first.output[0].merge_mode is None
+    assert first.to_dict()["output"][0].get("merge_mode") is None
+    assert second.items is not None
+    assert second.items[0].merge_mode is None
+
+
 # region: Image generation content
 
 

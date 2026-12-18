@@ -3123,9 +3123,10 @@ def _finalize_response(response: ChatResponse | AgentResponse) -> None:
 def _clear_merge_mode(content: Content) -> None:
     """Clear update-only merge state from finalized response content."""
     content.merge_mode = None
-    for value in (content.items, content.inputs, content.outputs):
-        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-            for item in cast("Sequence[Any]", value):
+    for value in (content.items, content.inputs, content.outputs, content.output):
+        nested = (value,) if isinstance(value, Content) else value
+        if isinstance(nested, Sequence) and not isinstance(nested, (str, bytes)):
+            for item in cast("Sequence[Any]", nested):
                 if isinstance(item, Content):
                     _clear_merge_mode(item)
     if isinstance(content.function_call, Content):
