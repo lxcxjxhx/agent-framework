@@ -294,10 +294,13 @@ def _reject_bot_token_url(url: str) -> None:
     """Raise when a resolved media URL carries a Telegram bot token.
 
     The URL becomes message content, so the model provider, the session store,
-    and telemetry would receive the token. ``data:`` URIs are not checked
-    because their payload is file content, not a credential.
+    and telemetry would receive the token. ``data:`` URIs with a base64 payload
+    are not checked because their payload is file content, not a credential;
+    a plain-text ``data:`` URI carries the credential itself and is checked.
     """
-    if url[:5].lower() != "data:" and _contains_bot_token(url):
+    if url[:5].lower() == "data:" and ";base64" in url[5:].split(",", 1)[0].lower():
+        return
+    if _contains_bot_token(url):
         raise RuntimeError(
             "resolve_file_url returned a URL that contains a Telegram bot token. Download the file and return a "
             "data: URI, or return a URL that does not carry credentials."
