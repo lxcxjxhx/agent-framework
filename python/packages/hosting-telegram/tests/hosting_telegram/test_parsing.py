@@ -266,6 +266,23 @@ class TestTelegramToRun:
             await telegram_to_run(update, resolve_file_url=resolve_file_url)
         assert "x" * 35 not in str(exc_info.value)
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            f"data:text/plain,bot123456:{'x' * 35}",
+            f"data:text/plain;charset=utf-8,bot123456:{'x' * 35}",
+        ],
+    )
+    async def test_media_resolver_rejects_plain_text_data_uri_with_bot_token(self, url: str) -> None:
+        update = _message_update(caption="a cute cat", photo=[{"file_id": "p1", "file_size": 10}])
+
+        async def resolve_file_url(file_id: str) -> str | None:
+            return url
+
+        with pytest.raises(RuntimeError, match="bot token") as exc_info:
+            await telegram_to_run(update, resolve_file_url=resolve_file_url)
+        assert "x" * 35 not in str(exc_info.value)
+
     async def test_media_resolver_accepts_data_uri(self) -> None:
         update = _message_update(photo=[{"file_id": "p1", "file_size": 10}])
 
