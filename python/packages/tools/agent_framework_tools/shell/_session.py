@@ -59,6 +59,10 @@ from ._truncate import (
 from ._types import ShellResult
 
 _SHUTDOWN_GRACE = 2.0
+# Windows: time the tree gets to exit after being terminated on a timeout.
+# Kept short so a timed-out command returns close to its timeout instead of
+# waiting out the graceful shutdown used for normal closes.
+_WINDOWS_TIMEOUT_KILL_GRACE = 0.2
 # Covers shell startup files, which run before the type probe.
 _DETECT_TIMEOUT = 30.0
 # Stderr tail included in the detection error so unsupported shells are explained.
@@ -279,8 +283,13 @@ class ShellSession:
         finally:
             self._close_generation += 1
 
-    async def _close_process(self) -> None:
-        """Stop the process without invalidating commands queued for recovery."""
+    async def _close_process(self, *, hard: bool = False) -> None:
+        """Stop the process without invalidating commands queued for recovery.
+
+        With ``hard`` the shell gets no ``exit`` line and no graceful wait: the
+        tree is terminated immediately. Used on Windows timeouts, where the
+        shell is mid-command and cannot read stdin anyway.
+        """
         async with self._lifecycle_lock:
             proc = self._proc
             self._proc = None
@@ -288,17 +297,20 @@ class ShellSession:
                 await self._cancel_readers()
                 return
             try:
-                if proc.stdin is not None and not proc.stdin.is_closing():
+                if not hard and proc.stdin is not None and not proc.stdin.is_closing():
                     try:
                         proc.stdin.write(b"exit\n")
                         await proc.stdin.drain()
                         proc.stdin.close()
                     except (ConnectionResetError, BrokenPipeError):
                         pass
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=_SHUTDOWN_GRACE)
-                except TimeoutError:
-                    await kill_process_tree(proc, grace=_SHUTDOWN_GRACE)
+                if hard:
+                    await kill_process_tree(proc, grace=_WINDOWS_TIMEOUT_KILL_GRACE)
+                else:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=_SHUTDOWN_GRACE)
+                    except TimeoutError:
+                        await kill_process_tree(proc, grace=_SHUTDOWN_GRACE)
             except Exception:  # nosec B110 - best-effort shutdown; falls through to forced kill in finally
                 pass
             finally:
@@ -461,12 +473,19 @@ class ShellSession:
                 exit_code = await asyncio.wait_for(_wait_for_sentinel(), timeout=timeout)
             except TimeoutError:
                 timed_out = True
-                await self._interrupt_current_command()
-                try:
-                    exit_code = await asyncio.wait_for(_wait_for_sentinel(), timeout=_SHUTDOWN_GRACE)
-                except (TimeoutError, RuntimeError, _SentinelOverflow):
-                    await self._close_process()
+                if sys.platform == "win32":
+                    # PowerShell treats CTRL_BREAK_EVENT as a request to break into its
+                    # debugger, not to stop the command, so the sentinel never arrives.
+                    # Kill the tree and let the next command start a fresh shell.
+                    await self._close_process(hard=True)
                     exit_code = 124
+                else:
+                    await self._interrupt_current_command()
+                    try:
+                        exit_code = await asyncio.wait_for(_wait_for_sentinel(), timeout=_SHUTDOWN_GRACE)
+                    except (TimeoutError, RuntimeError, _SentinelOverflow):
+                        await self._close_process()
+                        exit_code = 124
                 if sys.platform == "win32":
                     await self._close_process()
             except _SentinelOverflow:

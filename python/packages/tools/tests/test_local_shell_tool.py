@@ -9,6 +9,7 @@ import shlex
 import shutil
 import signal
 import sys
+import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from pathlib import Path
@@ -1162,25 +1163,12 @@ async def test_persistent_restart_cancels_readers_from_exited_shell(tmp_path: Pa
                 await asyncio.gather(followup, return_exceptions=True)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX subprocess simulates Windows recovery policy")
-async def test_windows_timeout_sentinel_does_not_reuse_exiting_process() -> None:
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX subprocess simulates Windows timeout policy")
+async def test_windows_timeout_kills_process_and_does_not_reuse_it() -> None:
     from agent_framework_tools.shell import _session
     from agent_framework_tools.shell._session import ShellSession
 
-    class SentinelThenExit(ShellSession):
-        def _build_script(self, command: str, sentinel: str) -> str:
-            if command == "interrupt-me":
-                # Real SIGINT flushes the completion marker, then waits for
-                # one stdin line before exiting. This deterministically
-                # models a marker preceding process exit: the next line
-                # must be cleanup's exit, not the queued user command.
-                return f"trap 'printf \"\\n{sentinel}_130\\n\"; read ignored; exit 130' INT; sleep 30\n"
-            return super()._build_script(command, sentinel)
-
-        async def _interrupt_current_command(self) -> None:
-            assert self._proc is not None
-            os.killpg(os.getpgid(self._proc.pid), signal.SIGINT)
-
+    class WindowsPathShell(ShellSession):
         async def _run_locked(
             self,
             command: str,
@@ -1189,29 +1177,50 @@ async def test_windows_timeout_sentinel_does_not_reuse_exiting_process() -> None
             max_stdout_bytes: int | None = None,
             drain_stderr: bool = True,
         ) -> ShellResult:
-            # Exercise only the Windows recovery decision on this POSIX runner.
+            # Exercise only the Windows timeout decision on this POSIX runner.
             windows = patch.object(_session, "sys", SimpleNamespace(platform="win32"))
-            with windows if command == "interrupt-me" else nullcontext():
+            with windows if command == "sleep 30" else nullcontext():
                 return await super()._run_locked(
                     command, timeout=timeout, max_stdout_bytes=max_stdout_bytes, drain_stderr=drain_stderr
                 )
 
-    async with SentinelThenExit(["/bin/sh"]) as session:
+    async with WindowsPathShell(["/bin/sh"]) as session:
         original_process = session._proc
         assert original_process is not None
         first, followup = await asyncio.gather(
-            session.run("interrupt-me", timeout=0.5),
+            session.run("sleep 30", timeout=0.5),
             session.run("printf recovered", timeout=5),
             return_exceptions=True,
         )
         assert isinstance(first, ShellResult), first
         assert first.timed_out
-        assert first.exit_code == 130
+        assert first.exit_code == 124
         assert isinstance(followup, ShellResult), followup
         assert followup.stdout == "recovered"
         assert followup.exit_code == 0
         assert original_process.returncode is not None
         assert session._proc is not original_process
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell timeout path")
+async def test_windows_persistent_timeout_returns_without_debugger_banner() -> None:
+    async with LocalShellTool(
+        mode="persistent",
+        approval_mode="never_require",
+        acknowledge_unsafe=True,
+    ) as tool:
+        started = time.monotonic()
+        result = await tool.run(
+            "while ($true) { Write-Output tick; Start-Sleep -Milliseconds 100 }", timeout=2.0
+        )
+        elapsed = time.monotonic() - started
+        assert result.timed_out is True
+        assert result.exit_code == 124
+        assert "Entering debug mode" not in result.stdout
+        assert elapsed < 4.0
+        followup = await tool.run("Write-Output recovered", timeout=10.0)
+        assert followup.stdout.strip() == "recovered"
+        assert followup.exit_code == 0
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX graceful interrupt contract")
